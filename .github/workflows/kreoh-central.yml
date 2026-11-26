@@ -1,0 +1,215 @@
+name: Publish Kreoh re.this to Maven Central
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload after confirming in Central Portal that this release has no deployment
+        type: boolean
+        default: false
+      deployment_id:
+        description: Existing Central Portal deployment ID to check without uploading
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kreoh-rethis-0.4.5-kreoh.1-central
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RELEASE_TAG: 0.4.5-kreoh.1
+  MAVEN_GROUP: com.kreoh.rethis
+  MAVEN_ARTIFACT: rethis-jvm
+  CENTRAL_API: https://central.sonatype.com/api/v1/publisher
+
+jobs:
+  test:
+    name: Test TLS and pool regressions on the release commit
+    if: >-
+      github.repository == 'Kreoh/re.this' && !github.event.repository.private &&
+      github.ref == 'refs/tags/0.4.5-kreoh.1' &&
+      (github.event_name == 'workflow_dispatch' || github.event.release.tag_name == '0.4.5-kreoh.1')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+      - name: Run focused JVM tests
+        run: |
+          ./gradlew :client:jvmTest \
+            --tests eu.vendeli.rethis.core.ConnectionFactoryTlsTest \
+            --tests eu.vendeli.rethis.core.ConnectionPoolIdleAccountingTest
+
+  publish:
+    name: Publish or check the Central deployment
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Select upload or status check
+        id: mode
+        env:
+          CONFIRMED_UPLOAD: ${{ inputs.upload }}
+          EXISTING_DEPLOYMENT: ${{ inputs.deployment_id }}
+        run: |
+          if [[ -n "$EXISTING_DEPLOYMENT" && "$CONFIRMED_UPLOAD" == true ]]; then
+            echo '::error::Choose an existing deployment ID or confirm a new upload.'
+            exit 1
+          fi
+          if [[ -n "$EXISTING_DEPLOYMENT" ]]; then
+            echo 'upload=false' >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_RUN_ATTEMPT" == 1 && ( "$GITHUB_EVENT_NAME" == release || "$CONFIRMED_UPLOAD" == true ) ]]; then
+            echo 'upload=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::error::Check Central Portal for an existing deployment before dispatching from the release tag.'
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.mode.outputs.upload == 'true'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download and verify the four published release assets
+        if: steps.mode.outputs.upload == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags --depth=1 origin "refs/tags/$RELEASE_TAG"
+          if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$GITHUB_SHA" ]]; then
+            echo '::error::The release tag moved after this run started.'
+            exit 1
+          fi
+
+          gh release view "$RELEASE_TAG" --repo Kreoh/re.this --json isDraft,publishedAt,tagName \
+            | jq -e --arg tag "$RELEASE_TAG" '(.tagName == $tag) and (.isDraft == false) and (.publishedAt != null)' >/dev/null
+
+          directory="$RUNNER_TEMP/central-bundle/${MAVEN_GROUP//./\/}/$MAVEN_ARTIFACT/$RELEASE_TAG"
+          mkdir -p "$directory"
+          base="$MAVEN_ARTIFACT-$RELEASE_TAG"
+          files=("$base.jar" "$base.pom" "$base-sources.jar" "$base-javadoc.jar")
+          patterns=()
+          for file in "${files[@]}"; do
+            patterns+=(--pattern "$file")
+          done
+          gh release download "$RELEASE_TAG" --repo Kreoh/re.this --dir "$directory" "${patterns[@]}"
+          (cd "$directory" && sha256sum "${files[@]}") > "$RUNNER_TEMP/kreoh-release.sha256"
+          diff -u <(LC_ALL=C sort gradle/kreoh-release.sha256) <(LC_ALL=C sort "$RUNNER_TEMP/kreoh-release.sha256")
+
+      - name: Check whether the coordinate is already published
+        if: steps.mode.outputs.upload == 'true'
+        run: |
+          path="${MAVEN_GROUP//./\/}/$MAVEN_ARTIFACT/$RELEASE_TAG/$MAVEN_ARTIFACT-$RELEASE_TAG.pom"
+          code=$(curl --silent --show-error --max-time 30 --output /dev/null --write-out '%{http_code}' \
+            "https://repo.maven.apache.org/maven2/$path")
+          case "$code" in
+            404) ;;
+            200)
+              echo '::error::This coordinate already has a POM on Maven Central. Check its existing deployment.'
+              exit 1
+              ;;
+            *)
+              echo "::error::Maven Central returned HTTP $code while checking for an existing release."
+              exit 1
+              ;;
+          esac
+
+      - name: Sign the verified assets and create the Maven bundle
+        if: steps.mode.outputs.upload == 'true'
+        env:
+          MAVEN_GPG_PRIVATE_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+        run: |
+          : "${MAVEN_GPG_PRIVATE_KEY:?Set the MAVEN_GPG_PRIVATE_KEY secret}"
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d)
+          trap 'gpgconf --kill gpg-agent || :; rm -rf -- "$GNUPGHOME"' EXIT
+          printf '%s\n' "$MAVEN_GPG_PRIVATE_KEY" | gpg --batch --import
+          unset MAVEN_GPG_PRIVATE_KEY
+
+          cd "$RUNNER_TEMP/central-bundle"
+          directory="${MAVEN_GROUP//./\/}/$MAVEN_ARTIFACT/$RELEASE_TAG"
+          base="$directory/$MAVEN_ARTIFACT-$RELEASE_TAG"
+          for file in "$base.jar" "$base.pom" "$base-sources.jar" "$base-javadoc.jar"; do
+            gpg --batch --armor --detach-sign "$file"
+            gpg --batch --verify "$file.asc" "$file"
+            md5sum "$file" | cut -d ' ' -f 1 > "$file.md5"
+            sha1sum "$file" | cut -d ' ' -f 1 > "$file.sha1"
+          done
+          zip -q -r "$RUNNER_TEMP/central-bundle.zip" com
+
+      - name: Submit the bundle and check Central Portal status
+        env:
+          UPLOAD: ${{ steps.mode.outputs.upload }}
+          DEPLOYMENT_ID: ${{ inputs.deployment_id }}
+          CENTRAL_PORTAL_USERNAME: ${{ secrets.CENTRAL_PORTAL_USERNAME }}
+          CENTRAL_PORTAL_PASSWORD: ${{ secrets.CENTRAL_PORTAL_PASSWORD }}
+        run: |
+          : "${CENTRAL_PORTAL_USERNAME:?Set the CENTRAL_PORTAL_USERNAME secret}"
+          : "${CENTRAL_PORTAL_PASSWORD:?Set the CENTRAL_PORTAL_PASSWORD secret}"
+          token=$(printf '%s:%s' "$CENTRAL_PORTAL_USERNAME" "$CENTRAL_PORTAL_PASSWORD" | base64 --wrap=0)
+          echo "::add-mask::$token"
+          unset CENTRAL_PORTAL_USERNAME CENTRAL_PORTAL_PASSWORD
+
+          curl_options=(--silent --show-error --fail-with-body --request POST --header "Authorization: Bearer $token")
+          deployment_name="$MAVEN_ARTIFACT-$RELEASE_TAG"
+          if [[ "$UPLOAD" == true ]]; then
+            if ! DEPLOYMENT_ID=$(curl "${curl_options[@]}" --max-time 120 \
+              --url-query "name=$deployment_name" --url-query 'publishingType=AUTOMATIC' \
+              --form "bundle=@$RUNNER_TEMP/central-bundle.zip;type=application/octet-stream" "$CENTRAL_API/upload"); then
+              echo "::error::Central upload failed. Look for $deployment_name in Central Portal before another upload."
+              exit 1
+            fi
+          fi
+          if [[ ! "$DEPLOYMENT_ID" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; then
+            echo '::error::Expected a Central Portal deployment UUID. Check the Portal before uploading again.'
+            exit 1
+          fi
+          echo "Central Portal deployment ID: $DEPLOYMENT_ID" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          coordinate="pkg:maven/$MAVEN_GROUP/$MAVEN_ARTIFACT@$RELEASE_TAG"
+          deadline=$((SECONDS + 1500))
+          while (( SECONDS < deadline )); do
+            if ! status=$(curl "${curl_options[@]}" --max-time 30 --url-query "id=$DEPLOYMENT_ID" "$CENTRAL_API/status"); then
+              echo "::error::Could not read Central deployment $DEPLOYMENT_ID. Check its status in Central Portal."
+              exit 1
+            fi
+            if ! state=$(jq -er --arg id "$DEPLOYMENT_ID" --arg name "$deployment_name" \
+              'select(.deploymentId == $id and .deploymentName == $name) | .deploymentState' <<< "$status"); then
+              echo "::error::The Central response did not identify deployment $DEPLOYMENT_ID as $deployment_name."
+              exit 1
+            fi
+            case "$state" in
+              PUBLISHED)
+                if ! jq -e --arg purl "$coordinate" '.purls == [$purl]' <<< "$status" >/dev/null; then
+                  echo "::error::Published deployment $DEPLOYMENT_ID did not contain exactly $coordinate."
+                  exit 1
+                fi
+                echo "Central deployment $DEPLOYMENT_ID is PUBLISHED for $coordinate." | tee -a "$GITHUB_STEP_SUMMARY"
+                exit 0
+                ;;
+              FAILED)
+                echo "::error::Central deployment $DEPLOYMENT_ID is FAILED."
+                printf 'Central errors: %s\n' "$(jq -c '.errors' <<< "$status")"
+                exit 1
+                ;;
+              PENDING|VALIDATING|VALIDATED|PUBLISHING)
+                echo "Central deployment $DEPLOYMENT_ID is $state."
+                sleep 15
+                ;;
+              *) echo '::error::Unexpected Central deployment state.'; exit 1 ;;
+            esac
+          done
+          echo "::error::Central deployment $DEPLOYMENT_ID has not finished. Check its status in Central Portal."
+          exit 1

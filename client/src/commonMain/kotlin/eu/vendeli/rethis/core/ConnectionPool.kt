@@ -13,8 +13,6 @@ import io.ktor.util.logging.*
 import io.ktor.utils.io.InternalAPI
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.onFailure
-import kotlinx.coroutines.channels.onSuccess
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.decrementAndFetch
@@ -66,14 +64,10 @@ internal class ConnectionPool(
                     return@launch
                 }
                 rec?.onConnectionCreated(addressLabel, success = true)
-                idleConnections
-                    .trySend(conn)
-                    .onSuccess {
-                        idleConnectionsCount.incrementAndFetch()
-                    }.onFailure {
-                        connectionFactory.dispose(conn)
-                        rec?.onConnectionDisposed(addressLabel, DisposeReason.CLOSE)
-                    }
+                if (!offerIdle(conn)) {
+                    connectionFactory.dispose(conn)
+                    rec?.onConnectionDisposed(addressLabel, DisposeReason.CLOSE)
+                }
             }
         }
         populationJob.invokeOnCompletion { logger.info("Connection pool initialized") }
@@ -93,7 +87,11 @@ internal class ConnectionPool(
             return withTimeout(cfg.connectionAcquireTimeout) aq@{
                 borrowCount.incrementAndFetch()
                 // fastest path
-                val idleConn = idleConnections.tryReceive().getOrNull()?.healthyOrNull()
+                val idleConn = idleConnections
+                    .tryReceive()
+                    .getOrNull()
+                    ?.also { idleConnectionsCount.decrementAndFetch() }
+                    ?.healthyOrNull()
                 if (idleConn != null) {
                     obs?.acquired(fastPath = true)
                     return@aq idleConn
@@ -256,13 +254,16 @@ internal class ConnectionPool(
     }
 
     private fun RConnection.fillPool() {
-        idleConnections
-            .trySend(this)
-            .onSuccess {
-                idleConnectionsCount.incrementAndFetch()
-            }.onFailure {
-                connectionFactory.dispose(this)
-            }
+        if (!offerIdle(this)) connectionFactory.dispose(this)
+    }
+
+    // The counter is raised before the send: once the connection is in the channel a concurrent
+    // acquire() may take it and decrement at once, which would otherwise drive the counter negative.
+    private fun offerIdle(conn: RConnection): Boolean {
+        idleConnectionsCount.incrementAndFetch()
+        if (idleConnections.trySend(conn).isSuccess) return true
+        idleConnectionsCount.decrementAndFetch()
+        return false
     }
 
     private suspend inline fun RConnection.healthyOrNull(): RConnection? {

@@ -1,0 +1,73 @@
+import org.gradle.api.publish.maven.MavenPublication
+import org.gradle.jvm.tasks.Jar
+
+// Run with libVersion set to the upstream tag so the public shared module retains its original version.
+gradle.rootProject { project ->
+    if (project.name == 'rethis') project.pluginManager.apply('maven-publish')
+}
+
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    if (root.name != 'rethis') return
+    def upstreamVersion = '0.4.5'
+    def releaseVersion = '0.4.5-kreoh.1'
+    def projectUrl = 'https://github.com/Kreoh/re.this'
+    def client = root.project(':client')
+    def upstreamPom = client.tasks.named('generatePomFileForJvmPublication')
+    def binary = client.tasks.named('jvmJar')
+    binary.configure {
+        from(root.file('LICENSE')) { into('META-INF') }
+        manifest.attributes('Implementation-Version': releaseVersion)
+    }
+    def docs = root.tasks.register('kreohJvmDocumentation', Jar) {
+        archiveBaseName.set('rethis-jvm')
+        archiveVersion.set(releaseVersion)
+        archiveClassifier.set('javadoc')
+        from(root.file('README.md'))
+        from(root.file('LICENSE')) { into('META-INF') }
+    }
+    root.publishing.publications.create('kreohJvm', MavenPublication) { pub ->
+        pub.groupId = 'com.kreoh.rethis'
+        pub.artifactId = 'rethis-jvm'
+        pub.version = releaseVersion
+        pub.artifact(binary)
+        pub.artifact(client.tasks.named('jvmSourcesJar')) { classifier = 'sources' }
+        pub.artifact(docs)
+        pub.pom {
+            name = 'Re.This JVM (Kreoh distribution)'
+            description = 'Kotlin Redis client with fixes for idle connection accounting and TLS writer disposal.'
+            url = projectUrl
+            licenses {
+                license {
+                    name = 'Apache License, Version 2.0'
+                    url = 'https://www.apache.org/licenses/LICENSE-2.0.txt'
+                }
+            }
+            developers {
+                developer { id = 'Vendelieu'; name = 'Vendelieu' }
+                developer { id = 'Kreoh'; name = 'Kreoh' }
+            }
+            scm {
+                connection = 'scm:git:https://github.com/Kreoh/re.this.git'
+                developerConnection = 'scm:git:ssh://git@github.com/Kreoh/re.this.git'
+                url = projectUrl
+                tag = releaseVersion
+            }
+            withXml {
+                def source = new groovy.xml.XmlParser(false, false).parse(upstreamPom.get().destination)
+                if (source.version.text() != upstreamVersion) {
+                    throw new GradleException("Set libVersion=${upstreamVersion} before building the release")
+                }
+                asNode().append(source.dependencies.first().clone())
+            }
+        }
+    }
+    root.tasks.named('generatePomFileForKreohJvmPublication').configure {
+        dependsOn(upstreamPom)
+        inputs.file(upstreamPom.map { it.destination })
+    }
+    root.publishing.repositories.maven {
+        name = 'kreohStaging'
+        url = root.layout.buildDirectory.dir('kreoh-maven')
+    }
+}
